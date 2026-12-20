@@ -1,0 +1,75 @@
+---
+# Role: post_restore_verify — Enables systemd timers/watchdog, configures dynamic UFW rules, cleans plaintext staging & runs smoke tests
+
+- name: Reload systemd daemon
+  ansible.builtin.systemd:
+    daemon_reload: true
+
+- name: Disable legacy weekly Google Drive timer if present
+  ansible.builtin.systemd:
+    name: gdrive-weekly-backup.timer
+    enabled: false
+    state: stopped
+  failed_when: false
+
+- name: Enable and start SRE Watchdog and automated backup/briefing timers
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - laptc-watchdog.service
+    - daily-backup.timer
+    - gdrive-daily-backup.timer
+    - full-system-backup.timer
+    - ghcr-image-sync.timer
+    - market-briefing.timer
+
+- name: Configure UFW firewall with dynamic Docker weng_network bridge rule for Watchdog (port 9099)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    NET_ID="$(docker network inspect {{ docker_network_name }} --format '{{ '{{.Id}}' }}')"
+    BRIDGE_IF="br-${NET_ID:0:12}"
+    GW_IP="$(docker network inspect {{ docker_network_name }} --format '{{ '{{(index .IPAM.Config 0).Gateway}}' }}')"
+
+    ufw default deny incoming
+    ufw default allow outgoing
+    ufw allow 22/tcp comment 'SSH'
+    ufw allow 80/tcp comment 'HTTP Caddy'
+    ufw allow 443/tcp comment 'HTTPS Caddy'
+    ufw allow 443/udp comment 'Caddy HTTP/3 QUIC'
+    ufw allow in on "${BRIDGE_IF}" to "${GW_IP}" port 9099 proto tcp comment 'SRE Watchdog from Docker'
+    ufw --force enable
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Remove decrypted plaintext staging directory from /tmp
+  ansible.builtin.file:
+    path: "{{ restore_stage_dir }}"
+    state: absent
+
+- name: Wait for containers to stabilize and run localhost HTTP smoke tests
+  ansible.builtin.uri:
+    url: "{{ item.url }}"
+    status_code: "{{ item.ok_codes }}"
+    timeout: 10
+  register: smoke_res
+  retries: 12
+  delay: 5
+  until: smoke_res.status in item.ok_codes
+  loop: "{{ smoke_endpoints }}"
+  loop_control:
+    label: "{{ item.name }} ({{ item.url }})"
+
+- name: Capture running Docker containers summary
+  ansible.builtin.command: docker ps --format "table {{ '{{.Names}}' }}\t{{ '{{.Status}}' }}\t{{ '{{.Image}}' }}"
+  register: docker_ps_out
+  changed_when: false
+
+- name: Display post-restore verification summary
+  ansible.builtin.debug:
+    msg:
+      - "All 12 localhost smoke tests PASSED!"
+      - "{{ docker_ps_out.stdout_lines }}"
+      - "NEXT STEP: Test domains with curl --resolve before updating DNS A records at your DNS registrar."

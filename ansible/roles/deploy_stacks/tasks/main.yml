@@ -1,0 +1,59 @@
+---
+# Role: deploy_stacks — Pulls custom images from GHCR Private (with automatic local build fallback) and boots all 12 stacks
+
+- name: Attempt GHCR Private pull for custom images (falls back cleanly to local build if unavailable)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    TOKEN="{{ ghcr_token }}"
+    OWNER="{{ ghcr_owner }}"
+
+    if [ -z "${TOKEN}" ] && [ -f /etc/laptc/secrets.env ]; then
+      TOKEN="$(awk -F= '/^GHCR_TOKEN=/{sub(/^GHCR_TOKEN=/,""); gsub(/^"|"$/,""); print}' /etc/laptc/secrets.env | tail -n 1)"
+    fi
+
+    if [ -z "${TOKEN}" ]; then
+      echo "[INFO] No GHCR_TOKEN found — skipping GHCR pull; stacks will build from restored /opt source."
+      exit 0
+    fi
+
+    printf '%s' "${TOKEN}" | docker login ghcr.io -u "${OWNER}" --password-stdin >/dev/null
+    trap 'docker logout ghcr.io >/dev/null 2>&1 || true' EXIT
+
+    {% for img in custom_images %}
+    if docker pull "ghcr.io/${OWNER}/{{ img.ghcr_pkg }}:latest"; then
+      docker tag "ghcr.io/${OWNER}/{{ img.ghcr_pkg }}:latest" "{{ img.local_tag }}"
+      echo "[OK] Pulled & tagged {{ img.local_tag }}"
+    else
+      echo "[WARN] GHCR pull failed for {{ img.ghcr_pkg }} — will fallback to docker compose build."
+    fi
+    {% endfor %}
+  args:
+    executable: /bin/bash
+  no_log: true
+  register: ghcr_pull_result
+  changed_when: true
+
+- name: Deploy all 12 Compose stacks in dependency order (GHCR image or automatic fallback build)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    cd "{{ item.dir }}"
+
+    NEED_BUILD=0
+    {% for req_img in item.required_images %}
+    if ! docker image inspect "{{ req_img }}" >/dev/null 2>&1; then
+      echo "[FALLBACK] Image {{ req_img }} not present locally — enabling --build for {{ item.name }}"
+      NEED_BUILD=1
+    fi
+    {% endfor %}
+
+    if [ "${NEED_BUILD}" -eq 1 ]; then
+      docker compose -p "{{ item.project }}" -f "{{ item.file }}" up -d --build
+    else
+      docker compose -p "{{ item.project }}" -f "{{ item.file }}" up -d --no-build
+    fi
+  args:
+    executable: /bin/bash
+  loop: "{{ compose_stacks }}"
+  loop_control:
+    label: "{{ item.name }}"
+  changed_when: true

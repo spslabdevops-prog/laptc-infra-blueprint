@@ -1,0 +1,149 @@
+---
+# ==============================================================================
+# laptc.cloud Disaster Recovery — Ansible Global Variables
+# Override any variable via `-e key=value` when running ansible-playbook.
+# ==============================================================================
+
+# Backup source:
+#   "local"  -> Upload encrypted .gpg files from Mac ~/Backups/laptc-dr/
+#   "gdrive" -> Download latest encrypted .gpg files directly from Google Drive via rclone
+backup_source: "local"
+
+# Paths on the Mac control node (Emergency Recovery Kit & Cold Backup)
+local_backup_dir: "{{ lookup('env', 'HOME') }}/Backups/laptc-dr"
+local_passphrase_file: "{{ lookup('env', 'HOME') }}/.laptc-dr-kit/backup_passphrase"
+local_rclone_conf: "{{ lookup('env', 'HOME') }}/.laptc-dr-kit/rclone.conf"
+
+# Optional override for exact archive filenames (leave empty to auto-select newest)
+system_snapshot_file: ""
+daily_backup_file: ""
+
+# Staging path on the target VPS (deleted automatically after restore completes)
+restore_stage_dir: "/tmp/laptc_restore"
+
+# Host configuration
+host_timezone: "Asia/Ho_Chi_Minh"
+swap_size_mb: 2048
+contentbot_uid: 1000
+contentbot_gid: 1000
+docker_network_name: "weng_network"
+docker_network_subnet: "172.20.0.0/16"
+docker_network_gateway: "172.20.0.1"
+
+# GHCR Private Registry configuration
+ghcr_owner: "spslabdevops-prog"
+ghcr_token: "{{ lookup('env', 'GHCR_TOKEN') | default('', true) }}"
+
+# Custom Docker images synced to GHCR Private (with automatic local build fallback)
+custom_images:
+  - container: "weng_app"
+    ghcr_pkg: "weng-app"
+    local_tag: "laptc/weng-app:latest"
+  - container: "cv_app"
+    ghcr_pkg: "cv-app"
+    local_tag: "cv-app:latest"
+  - container: "wiki_app"
+    ghcr_pkg: "laptc-wiki"
+    local_tag: "laptc-wiki:latest"
+  - container: "templates_app"
+    ghcr_pkg: "templates-app"
+    local_tag: "templates-app:latest"
+  - container: "invest_app"
+    ghcr_pkg: "invest-app"
+    local_tag: "invest-app:latest"
+  - container: "masterlearn_app"
+    ghcr_pkg: "masterlearn-app"
+    local_tag: "masterlearn-app:latest"
+  - container: "wtrading_app"
+    ghcr_pkg: "wtrading-app"
+    local_tag: "wtrading-app:latest"
+  - container: "content_factory-api-1"
+    ghcr_pkg: "content-factory-api"
+    local_tag: "content_factory-api:latest"
+  - container: "content_factory-worker-1"
+    ghcr_pkg: "content-factory-worker"
+    local_tag: "content_factory-worker:latest"
+  - container: "content_factory-scheduler-1"
+    ghcr_pkg: "content-factory-scheduler"
+    local_tag: "content_factory-scheduler:latest"
+
+# Ordered Compose stack deployment (weng_network created first in base_host)
+compose_stacks:
+  - name: "weng"
+    dir: "/opt/weng"
+    file: "docker-compose.yml"
+    project: "weng"
+    required_images: ["laptc/weng-app:latest"]
+  - name: "pocketbase"
+    dir: "/opt/pocketbase"
+    file: "docker-compose.yml"
+    project: "pocketbase"
+    required_images: []
+  - name: "uptime-kuma"
+    dir: "/opt/uptime-kuma"
+    file: "docker-compose.yml"
+    project: "uptime-kuma"
+    required_images: []
+  - name: "travel"
+    dir: "/opt/travel"
+    file: "docker-compose.yml"
+    project: "travel"
+    required_images: []
+  - name: "cv"
+    dir: "/opt/cv"
+    file: "docker-compose.yml"
+    project: "cv"
+    required_images: ["cv-app:latest"]
+  - name: "wiki"
+    dir: "/opt/wiki"
+    file: "docker-compose.yml"
+    project: "wiki"
+    required_images: ["laptc-wiki:latest"]
+  - name: "tools-hub"
+    dir: "/opt/tools-hub"
+    file: "docker-compose.yml"
+    project: "tools-hub"
+    required_images: []
+  - name: "templates"
+    dir: "/opt/templates"
+    file: "docker-compose.yml"
+    project: "templates"
+    required_images: ["templates-app:latest"]
+  - name: "invest"
+    dir: "/opt/invest"
+    file: "compose.yml"
+    project: "invest"
+    required_images: ["invest-app:latest"]
+  - name: "masterlearn"
+    dir: "/opt/masterlearn/deploy"
+    file: "compose.yml"
+    project: "masterlearn"
+    required_images: ["masterlearn-app:latest"]
+  - name: "wtrading"
+    dir: "/opt/wtrading/deploy"
+    file: "compose.yml"
+    project: "wtrading"
+    required_images: ["wtrading-app:latest"]
+  - name: "content_factory"
+    dir: "/opt/content-factory"
+    file: "docker-compose.yml"
+    project: "content_factory"
+    required_images:
+      - "content_factory-api:latest"
+      - "content_factory-worker:latest"
+      - "content_factory-scheduler:latest"
+
+# Smoke test endpoints verified on localhost after restore
+smoke_endpoints:
+  - { name: "WENG App",       url: "http://127.0.0.1:3456/health",         ok_codes: [200] }
+  - { name: "PocketBase",     url: "http://127.0.0.1:8090/api/health",     ok_codes: [200] }
+  - { name: "Uptime Kuma",    url: "http://127.0.0.1:3001/",               ok_codes: [200, 301, 302] }
+  - { name: "CV Portfolio",   url: "http://127.0.0.1:4173/",               ok_codes: [200] }
+  - { name: "LapTC Wiki",     url: "http://127.0.0.1:8080/healthz",        ok_codes: [200] }
+  - { name: "Tools Hub",      url: "http://127.0.0.1:8085/tools/health",   ok_codes: [200] }
+  - { name: "Templates",      url: "http://127.0.0.1:3005/api/health",     ok_codes: [200] }
+  - { name: "Invest Local",   url: "http://127.0.0.1:4174/api/health",     ok_codes: [200] }
+  - { name: "MasterLearn",    url: "http://127.0.0.1:8788/",               ok_codes: [200, 301, 302, 307] }
+  - { name: "Market Lens",    url: "http://127.0.0.1:8787/api/health",     ok_codes: [200] }
+  - { name: "n8n",            url: "http://127.0.0.1:5678/healthz",        ok_codes: [200] }
+  - { name: "SRE Watchdog",   url: "http://127.0.0.1:9099/health",         ok_codes: [200] }

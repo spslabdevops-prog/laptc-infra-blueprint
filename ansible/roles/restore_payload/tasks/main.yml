@@ -1,0 +1,222 @@
+---
+# Role: restore_payload — Transfers/downloads GPG backups, verifies SHA-256, decrypts, restores /opt & host configs
+
+- name: Install backup_passphrase on target VPS
+  ansible.builtin.copy:
+    src: "{{ local_passphrase_file }}"
+    dest: /etc/laptc/backup_passphrase
+    owner: root
+    group: root
+    mode: "0600"
+  no_log: true
+
+# --- SOURCE MODE A: LOCAL MAC COLD BACKUP ---
+- name: Stage latest encrypted backups from Mac control node
+  when: backup_source == "local"
+  block:
+    - name: Locate latest full-system snapshot on Mac
+      delegate_to: localhost
+      become: false
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -n "{{ system_snapshot_file }}" ]; then
+          FOUND="{{ system_snapshot_file }}"
+        else
+          FOUND="$(find "{{ local_backup_dir }}/system" -maxdepth 1 -type f -name 'laptc_system_*.tar.gz.gpg' | sort | tail -n 1)"
+        fi
+        [ -n "${FOUND}" ] && [ -f "${FOUND}" ] || { echo "No full-system snapshot found in {{ local_backup_dir }}/system" >&2; exit 1; }
+        echo "${FOUND}"
+      args:
+        executable: /bin/bash
+      register: mac_system_gpg
+      changed_when: false
+
+    - name: Locate latest daily data backup on Mac
+      delegate_to: localhost
+      become: false
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -n "{{ daily_backup_file }}" ]; then
+          FOUND="{{ daily_backup_file }}"
+        else
+          FOUND="$(find "{{ local_backup_dir }}/daily" -maxdepth 1 -type f -name 'laptc_backup_*.tar.gz.gpg' | sort | tail -n 1)"
+        fi
+        [ -n "${FOUND}" ] && [ -f "${FOUND}" ] || { echo "No daily backup found in {{ local_backup_dir }}/daily" >&2; exit 1; }
+        echo "${FOUND}"
+      args:
+        executable: /bin/bash
+      register: mac_daily_gpg
+      changed_when: false
+
+    - name: Upload full-system snapshot (.gpg + optional .sha256) to VPS
+      ansible.builtin.copy:
+        src: "{{ mac_system_gpg.stdout | trim }}"
+        dest: "{{ restore_stage_dir }}/{{ mac_system_gpg.stdout | trim | basename }}"
+        mode: "0600"
+
+    - name: Upload full-system SHA-256 checksum if present
+      ansible.builtin.copy:
+        src: "{{ mac_system_gpg.stdout | trim }}.sha256"
+        dest: "{{ restore_stage_dir }}/{{ mac_system_gpg.stdout | trim | basename }}.sha256"
+        mode: "0600"
+      failed_when: false
+
+    - name: Upload daily backup (.gpg + optional .sha256) to VPS
+      ansible.builtin.copy:
+        src: "{{ mac_daily_gpg.stdout | trim }}"
+        dest: "{{ restore_stage_dir }}/{{ mac_daily_gpg.stdout | trim | basename }}"
+        mode: "0600"
+
+    - name: Upload daily SHA-256 checksum if present
+      ansible.builtin.copy:
+        src: "{{ mac_daily_gpg.stdout | trim }}.sha256"
+        dest: "{{ restore_stage_dir }}/{{ mac_daily_gpg.stdout | trim | basename }}.sha256"
+        mode: "0600"
+      failed_when: false
+
+    - name: Record staged filenames
+      ansible.builtin.set_fact:
+        staged_system_gpg: "{{ mac_system_gpg.stdout | trim | basename }}"
+        staged_daily_gpg: "{{ mac_daily_gpg.stdout | trim | basename }}"
+
+# --- SOURCE MODE B: DIRECT GOOGLE DRIVE VIA RCLONE ---
+- name: Download latest encrypted backups directly from Google Drive
+  when: backup_source == "gdrive"
+  block:
+    - name: Install rclone.conf from Emergency Recovery Kit
+      ansible.builtin.copy:
+        src: "{{ local_rclone_conf }}"
+        dest: /root/.config/rclone/rclone.conf
+        owner: root
+        group: root
+        mode: "0600"
+      no_log: true
+
+    - name: Find newest full-system snapshot on gdrive:system/
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -n "{{ system_snapshot_file }}" ]; then
+          echo "{{ system_snapshot_file }}"
+        else
+          rclone lsf gdrive:system/ --files-only | grep -E '^laptc_system_.*\.tar\.gz\.gpg$' | sort | tail -n 1
+        fi
+      args:
+        executable: /bin/bash
+      register: gdrive_system_gpg
+      changed_when: false
+
+    - name: Find newest daily backup on gdrive:daily/
+      ansible.builtin.shell: |
+        set -euo pipefail
+        if [ -n "{{ daily_backup_file }}" ]; then
+          echo "{{ daily_backup_file }}"
+        else
+          rclone lsf gdrive:daily/ --files-only | grep -E '^laptc_backup_.*\.tar\.gz\.gpg$' | sort | tail -n 1
+        fi
+      args:
+        executable: /bin/bash
+      register: gdrive_daily_gpg
+      changed_when: false
+
+    - name: Pull encrypted full-system & daily archives from Google Drive
+      ansible.builtin.shell: |
+        set -euo pipefail
+        SYS="{{ gdrive_system_gpg.stdout | trim }}"
+        DAY="{{ gdrive_daily_gpg.stdout | trim }}"
+        rclone copy "gdrive:system/${SYS}" "{{ restore_stage_dir }}/" --stats-one-line
+        rclone copy "gdrive:system/${SYS}.sha256" "{{ restore_stage_dir }}/" --stats-one-line || true
+        rclone copy "gdrive:daily/${DAY}" "{{ restore_stage_dir }}/" --stats-one-line
+        rclone copy "gdrive:daily/${DAY}.sha256" "{{ restore_stage_dir }}/" --stats-one-line || true
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Record staged filenames
+      ansible.builtin.set_fact:
+        staged_system_gpg: "{{ gdrive_system_gpg.stdout | trim }}"
+        staged_daily_gpg: "{{ gdrive_daily_gpg.stdout | trim }}"
+
+- name: Verify SHA-256 checksums and decrypt GPG archives
+  ansible.builtin.shell: |
+    set -euo pipefail
+    umask 077
+    cd "{{ restore_stage_dir }}"
+
+    for f in "{{ staged_system_gpg }}" "{{ staged_daily_gpg }}"; do
+      if [ -f "${f}.sha256" ]; then
+        sha256sum -c "${f}.sha256"
+      fi
+    done
+
+    rm -rf system daily
+    mkdir -p system daily
+
+    gpg --batch --yes --pinentry-mode loopback \
+      --passphrase-file /etc/laptc/backup_passphrase \
+      --decrypt "{{ staged_system_gpg }}" | tar -xzf - -C system
+
+    gpg --batch --yes --pinentry-mode loopback \
+      --passphrase-file /etc/laptc/backup_passphrase \
+      --decrypt "{{ staged_daily_gpg }}" | tar -xzf - -C daily
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Restore /opt stacks, source code, compose files, portal, watchdog & scripts
+  ansible.builtin.shell: |
+    set -euo pipefail
+    tar -xf "{{ restore_stage_dir }}/system/opt.tar" -C /opt
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Restore host-level secrets, rclone.conf, systemd units and fail2ban configs
+  ansible.builtin.shell: |
+    set -euo pipefail
+    META="{{ restore_stage_dir }}/system/system_meta"
+
+    if [ -f "${META}/etc/laptc/secrets.env" ]; then
+      install -m 0600 -o root -g root "${META}/etc/laptc/secrets.env" /etc/laptc/secrets.env
+    fi
+    if [ -f "${META}/root/.config/rclone/rclone.conf" ]; then
+      install -m 0600 -o root -g root "${META}/root/.config/rclone/rclone.conf" /root/.config/rclone/rclone.conf
+    fi
+    if [ -d "${META}/etc/systemd/system" ]; then
+      cp -a "${META}/etc/systemd/system/"* /etc/systemd/system/
+    fi
+    if [ -d "${META}/etc/fail2ban/jail.d" ]; then
+      cp -a "${META}/etc/fail2ban/jail.d/"* /etc/fail2ban/jail.d/ 2>/dev/null || true
+    fi
+    if [ -f "${META}/etc/fail2ban/jail.local" ]; then
+      cp -a "${META}/etc/fail2ban/jail.local" /etc/fail2ban/jail.local
+    fi
+
+    # Ensure executable permissions on operational scripts & watchdog
+    chmod 0700 /opt/scripts/*.sh /opt/scripts/sqlite_online_backup.py 2>/dev/null || true
+    chmod 0700 /opt/watchdog/watchdog.py 2>/dev/null || true
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Ensure required bind-mount host paths exist with exact container ownership
+  ansible.builtin.shell: |
+    set -euo pipefail
+    mkdir -p \
+      /opt/cv/data \
+      /opt/invest/data \
+      /opt/wtrading/var \
+      /opt/masterlearn/var \
+      /opt/travel/data/db \
+      /opt/travel/html \
+      /opt/tools-hub/data \
+      /opt/tools-hub/logs \
+      /opt/pocketbase/pb_data \
+      /opt/pocketbase/pb_hooks \
+      /opt/uptime-kuma/data \
+      /opt/content-factory/data
+
+    chown -R {{ contentbot_uid }}:{{ contentbot_gid }} /opt/cv/data /opt/invest/data /opt/wtrading/var
+    chown -R 33:33 /opt/travel/html
+  args:
+    executable: /bin/bash
+  changed_when: true

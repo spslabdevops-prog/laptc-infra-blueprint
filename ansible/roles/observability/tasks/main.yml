@@ -1,0 +1,76 @@
+---
+# Role: observability — Deploys lightweight Prometheus, Node Exporter, cAdvisor, Alertmanager & Grafana
+
+- name: Ensure /opt/observability directories exist
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    owner: root
+    group: root
+    mode: "{{ item.mode }}"
+  loop:
+    - { path: "/opt/observability", mode: "0755" }
+    - { path: "/opt/observability/secrets", mode: "0755" }
+    - { path: "/opt/observability/grafana/provisioning/datasources", mode: "0755" }
+    - { path: "/opt/observability/grafana/provisioning/dashboards", mode: "0755" }
+    - { path: "/opt/observability/grafana/dashboards", mode: "0755" }
+
+- name: Synchronize Observability configuration files from control node
+  ansible.builtin.copy:
+    src: "{{ playbook_dir }}/../observability/{{ item }}"
+    dest: "/opt/observability/{{ item }}"
+    owner: root
+    group: root
+    mode: "0644"
+  loop:
+    - docker-compose.yml
+    - prometheus.yml
+    - alert_rules.yml
+    - alertmanager.yml
+    - grafana/provisioning/datasources/prometheus.yml
+    - grafana/provisioning/dashboards/dashboards.yml
+    - grafana/dashboards/laptc-sre-overview.json
+
+- name: Derive Alertmanager Telegram token file and Grafana .env from /etc/laptc/secrets.env
+  ansible.builtin.shell: |
+    set -euo pipefail
+    TG_TOKEN="$(awk -F= '/^TELEGRAM_BOT_TOKEN=/{print $2}' /etc/laptc/secrets.env)"
+    test -n "${TG_TOKEN}"
+    printf '%s' "${TG_TOKEN}" > /opt/observability/secrets/telegram_bot_token
+    chown 65534:65534 /opt/observability/secrets/telegram_bot_token
+    chmod 600 /opt/observability/secrets/telegram_bot_token
+
+    if ! grep -q '^GRAFANA_ADMIN_PASSWORD=' /etc/laptc/secrets.env; then
+      printf 'GRAFANA_ADMIN_PASSWORD=%s\n' "$(openssl rand -hex 20)" >> /etc/laptc/secrets.env
+    fi
+    GF_PASS="$(awk -F= '/^GRAFANA_ADMIN_PASSWORD=/{print $2}' /etc/laptc/secrets.env)"
+    printf 'GRAFANA_ADMIN_USER=admin\nGRAFANA_ADMIN_PASSWORD=%s\n' "${GF_PASS}" > /opt/observability/.env
+    chmod 600 /opt/observability/.env
+  args:
+    executable: /bin/bash
+  no_log: true
+  changed_when: true
+
+- name: Start Observability Docker Compose stack
+  ansible.builtin.command: docker compose up -d
+  args:
+    chdir: /opt/observability
+  changed_when: true
+
+- name: Verify Prometheus readiness on 127.0.0.1:9090
+  ansible.builtin.uri:
+    url: http://127.0.0.1:9090/-/healthy
+    status_code: 200
+  retries: 10
+  delay: 3
+  register: prom_health
+  until: prom_health.status == 200
+
+- name: Verify Grafana readiness on 127.0.0.1:3000
+  ansible.builtin.uri:
+    url: http://127.0.0.1:3000/api/health
+    status_code: 200
+  retries: 10
+  delay: 3
+  register: grafana_health
+  until: grafana_health.status == 200

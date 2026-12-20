@@ -1,0 +1,12 @@
+.env
+*.env
+!*.env.example
+secrets/
+inventory.ini
+*.gpg
+*.tar.gz
+*.sqlite
+*.db
+__pycache__/
+*.py[cod]
+.DS_Store

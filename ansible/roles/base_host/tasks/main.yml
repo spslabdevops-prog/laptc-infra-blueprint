@@ -1,0 +1,176 @@
+---
+# Role: base_host — Prepares bare Ubuntu 24.04 VPS (Docker, Swap, contentbot, UFW/Fail2ban, weng_network)
+
+- name: Set host timezone to Asia/Ho_Chi_Minh
+  ansible.builtin.command: "timedatectl set-timezone {{ host_timezone }}"
+  changed_when: false
+
+- name: Install base system packages
+  ansible.builtin.apt:
+    update_cache: true
+    cache_valid_time: 3600
+    name:
+      - ca-certificates
+      - curl
+      - gnupg
+      - jq
+      - lsb-release
+      - python3
+      - python3-venv
+      - rclone
+      - rsync
+      - sqlite3
+      - tar
+      - gzip
+      - ufw
+      - fail2ban
+    state: present
+
+- name: Check if Docker is already installed
+  ansible.builtin.command: docker --version
+  register: docker_check
+  failed_when: false
+  changed_when: false
+
+- name: Install Docker Engine & Docker Compose v2 from official Docker APT repo
+  when: docker_check.rc != 0
+  block:
+    - name: Create /etc/apt/keyrings
+      ansible.builtin.file:
+        path: /etc/apt/keyrings
+        state: directory
+        mode: "0755"
+
+    - name: Download Docker GPG key
+      ansible.builtin.get_url:
+        url: https://download.docker.com/linux/ubuntu/gpg
+        dest: /etc/apt/keyrings/docker.asc
+        mode: "0644"
+
+    - name: Add Docker APT repository
+      ansible.builtin.deb822_repository:
+        name: docker
+        types: [deb]
+        uris: ["https://download.docker.com/linux/ubuntu"]
+        suites: ["{{ ansible_distribution_release }}"]
+        components: [stable]
+        architectures: ["{{ 'amd64' if ansible_architecture == 'x86_64' else 'arm64' }}"]
+        signed_by: /etc/apt/keyrings/docker.asc
+        state: present
+
+    - name: Install Docker CE packages
+      ansible.builtin.apt:
+        update_cache: true
+        name:
+          - docker-ce
+          - docker-ce-cli
+          - containerd.io
+          - docker-buildx-plugin
+          - docker-compose-plugin
+        state: present
+
+- name: Ensure Docker and Fail2ban services are enabled and running
+  ansible.builtin.systemd:
+    name: "{{ item }}"
+    enabled: true
+    state: started
+  loop:
+    - docker
+    - fail2ban
+
+- name: Check active swap space
+  ansible.builtin.command: swapon --show --noheadings
+  register: swap_active
+  changed_when: false
+
+- name: Provision 2 GiB swapfile to prevent OOM-kills on fresh VPS
+  when: swap_active.stdout | trim == ""
+  block:
+    - name: Allocate /swapfile
+      ansible.builtin.command: "fallocate -l {{ swap_size_mb }}M /swapfile"
+      args:
+        creates: /swapfile
+
+    - name: Secure /swapfile permissions
+      ansible.builtin.file:
+        path: /swapfile
+        mode: "0600"
+
+    - name: Format and enable /swapfile
+      ansible.builtin.shell: |
+        mkswap /swapfile
+        swapon /swapfile
+      args:
+        executable: /bin/bash
+      changed_when: true
+
+    - name: Persist /swapfile in /etc/fstab
+      ansible.builtin.lineinfile:
+        path: /etc/fstab
+        line: "/swapfile none swap sw 0 0"
+        state: present
+
+    - name: Tune vm.swappiness=10
+      ansible.posix.sysctl:
+        name: vm.swappiness
+        value: "10"
+        sysctl_set: true
+        reload: true
+
+    - name: Tune vm.vfs_cache_pressure=50
+      ansible.posix.sysctl:
+        name: vm.vfs_cache_pressure
+        value: "50"
+        sysctl_set: true
+        reload: true
+
+- name: Ensure contentbot user exists (gracefully handles UID 1000 if pre-assigned on Ubuntu 24.04)
+  ansible.builtin.shell: |
+    set -euo pipefail
+    if id contentbot >/dev/null 2>&1; then
+      usermod -aG docker contentbot
+      exit 0
+    fi
+    if getent group {{ contentbot_gid }} >/dev/null 2>&1; then
+      groupadd --non-unique --gid {{ contentbot_gid }} contentbot || true
+    else
+      groupadd --gid {{ contentbot_gid }} contentbot
+    fi
+    if getent passwd {{ contentbot_uid }} >/dev/null 2>&1; then
+      useradd --non-unique --uid {{ contentbot_uid }} --gid {{ contentbot_gid }} -m -s /bin/bash -G docker contentbot
+    else
+      useradd --uid {{ contentbot_uid }} --gid {{ contentbot_gid }} -m -s /bin/bash -G docker contentbot
+    fi
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Create core host directories with strict permissions
+  ansible.builtin.file:
+    path: "{{ item.path }}"
+    state: directory
+    mode: "{{ item.mode }}"
+    owner: root
+    group: root
+  loop:
+    - { path: "/etc/laptc", mode: "0700" }
+    - { path: "/root/.config/rclone", mode: "0700" }
+    - { path: "/opt/backups/encrypted/daily", mode: "0700" }
+    - { path: "/opt/backups/encrypted/system", mode: "0700" }
+    - { path: "{{ restore_stage_dir }}", mode: "0700" }
+
+- name: Check if shared Docker network weng_network exists
+  ansible.builtin.command: "docker network inspect {{ docker_network_name }}"
+  register: weng_net_check
+  failed_when: false
+  changed_when: false
+
+- name: Create shared Docker network weng_network with predictable subnet
+  when: weng_net_check.rc != 0
+  ansible.builtin.command: >-
+    docker network create
+    --driver bridge
+    --subnet {{ docker_network_subnet }}
+    --gateway {{ docker_network_gateway }}
+    {{ docker_network_name }}
+  changed_when: true

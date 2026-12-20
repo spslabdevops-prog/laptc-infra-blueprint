@@ -1,0 +1,54 @@
+---
+# ==============================================================================
+# laptc.cloud Full-System Disaster Recovery Playbook
+# Restores the entire 12-stack ecosystem (14 laptc.cloud containers +
+# content_factory/n8n + Watchdog + Backup Timers + UFW/Fail2ban) onto a bare
+# Ubuntu 24.04 VPS.
+#
+# Examples:
+#   # Restore from Mac cold backup (default):
+#   ansible-playbook -i inventory.ini restore_vps.yml
+#
+#   # Restore directly from Google Drive (requires ~/.laptc-dr-kit/rclone.conf):
+#   ansible-playbook -i inventory.ini restore_vps.yml -e backup_source=gdrive
+# ==============================================================================
+- name: Restore full laptc.cloud ecosystem onto bare Ubuntu 24.04 VPS
+  hosts: dr_target
+  become: true
+  gather_facts: true
+
+  pre_tasks:
+    - name: Verify target OS is Ubuntu
+      ansible.builtin.assert:
+        that:
+          - ansible_distribution == "Ubuntu"
+        fail_msg: "This DR playbook targets Ubuntu 24.04 LTS (detected: {{ ansible_distribution }} {{ ansible_distribution_version }})."
+
+    - name: Ensure local backup passphrase exists on control node
+      delegate_to: localhost
+      become: false
+      ansible.builtin.stat:
+        path: "{{ local_passphrase_file }}"
+      register: passphrase_stat
+
+    - name: Abort if Emergency Recovery Kit passphrase is missing
+      ansible.builtin.assert:
+        that:
+          - passphrase_stat.stat.exists
+        fail_msg: >-
+          Missing passphrase file at {{ local_passphrase_file }}.
+          Copy backup_passphrase from your Emergency Recovery Kit or override -e local_passphrase_file=/path/to/passphrase.
+
+  roles:
+    - role: base_host
+      tags: ["base", "host"]
+    - role: restore_payload
+      tags: ["payload", "decrypt"]
+    - role: restore_databases
+      tags: ["databases", "db"]
+    - role: deploy_stacks
+      tags: ["stacks", "deploy"]
+    - role: observability
+      tags: ["observability", "monitoring"]
+    - role: post_restore_verify
+      tags: ["verify", "firewall", "systemd"]

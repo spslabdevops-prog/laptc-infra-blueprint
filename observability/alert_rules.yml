@@ -1,0 +1,56 @@
+groups:
+  - name: laptc_host_and_container_alerts
+    rules:
+      - alert: HostHighMemory
+        expr: (1 - (node_memory_MemAvailable_bytes / node_memory_MemTotal_bytes)) * 100 > 85
+        for: 5m
+        labels:
+          severity: critical
+        annotations:
+          summary: "VPS RAM usage above 85% for 5m"
+          description: "Available RAM dropped below 15% (current usage: {{ printf \"%.1f\" $value }}%). Check top containers and PHP/Node processes."
+
+      - alert: HostDiskWillFillIn24h
+        expr: predict_linear(node_filesystem_avail_bytes{mountpoint="/",fstype!="tmpfs"}[6h], 24*3600) <= 0
+        for: 15m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Root filesystem / predicted to fill within 24h"
+          description: "Based on the last 6h disk growth rate, root partition / will exhaust free space in under 24 hours."
+
+      - alert: HostHighInodeUsage
+        expr: (1 - (node_filesystem_files_free{mountpoint="/",fstype!="tmpfs"} / node_filesystem_files{mountpoint="/",fstype!="tmpfs"})) * 100 > 85
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "Root filesystem inode usage above 85%"
+          description: "Inode utilization on / reached {{ printf \"%.1f\" $value }}%. Inspect session/cache directories and Docker overlay."
+
+      - alert: ContainerRestartLoop
+        expr: changes(container_start_time_seconds{name!=""}[15m]) > 3
+        for: 2m
+        labels:
+          severity: critical
+        annotations:
+          summary: "Container {{ $labels.name }} is in a restart loop"
+          description: "Container {{ $labels.name }} restarted more than 3 times in the last 15 minutes."
+
+      - alert: HostSwapMissingOrHigh
+        expr: node_memory_SwapTotal_bytes == 0 or ((1 - (node_memory_SwapFree_bytes / clamp_min(node_memory_SwapTotal_bytes, 1))) * 100 > 80)
+        for: 10m
+        labels:
+          severity: warning
+        annotations:
+          summary: "VPS Swap missing (0 B) or utilization above 80%"
+          description: "Swap health threshold breached (value={{ printf \"%.1f\" $value }}). Risk of OOM-Killer during traffic spikes."
+
+      - alert: WatchdogCircuitBreakerActive
+        expr: laptc_circuit_breaker_active_total > 0
+        for: 1m
+        labels:
+          severity: critical
+        annotations:
+          summary: "SRE Watchdog engaged Hub circuit breaker"
+          description: "{{ $value }} service block(s) currently placed in maintenance mode due to persistent container failures."

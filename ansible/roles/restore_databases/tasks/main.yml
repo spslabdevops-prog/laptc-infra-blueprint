@@ -1,0 +1,187 @@
+---
+# Role: restore_databases — Overlays latest daily SQLite/files, boots RDBMS containers, imports SQL dumps BEFORE apps start
+
+- name: Overlay newest daily SQLite databases and live state files onto /opt
+  ansible.builtin.shell: |
+    set -euo pipefail
+    DAY="{{ restore_stage_dir }}/daily"
+
+    # 1. PocketBase
+    if [ -d "${DAY}/pocketbase/pb_data" ]; then
+      rm -f /opt/pocketbase/pb_data/data.db-wal /opt/pocketbase/pb_data/data.db-shm \
+            /opt/pocketbase/pb_data/auxiliary.db-wal /opt/pocketbase/pb_data/auxiliary.db-shm
+      cp -a "${DAY}/pocketbase/pb_data/." /opt/pocketbase/pb_data/
+    fi
+    if [ -d "${DAY}/pocketbase/pb_hooks" ]; then
+      cp -a "${DAY}/pocketbase/pb_hooks/." /opt/pocketbase/pb_hooks/
+    fi
+
+    # 2. Uptime Kuma
+    if [ -d "${DAY}/uptime_kuma" ]; then
+      rm -f /opt/uptime-kuma/data/kuma.db-wal /opt/uptime-kuma/data/kuma.db-shm
+      cp -a "${DAY}/uptime_kuma/." /opt/uptime-kuma/data/
+    fi
+
+    # 3. WTrading (Market Lens)
+    if [ -f "${DAY}/wtrading/var/market-lens.sqlite" ]; then
+      rm -f /opt/wtrading/var/market-lens.sqlite-wal /opt/wtrading/var/market-lens.sqlite-shm
+      cp -a "${DAY}/wtrading/var/market-lens.sqlite" /opt/wtrading/var/market-lens.sqlite
+    fi
+    if [ -d "${DAY}/wtrading_extra/opt/wtrading/var" ]; then
+      cp -a "${DAY}/wtrading_extra/opt/wtrading/var/." /opt/wtrading/var/
+    fi
+    if [ -d /opt/wtrading/var ]; then
+      chown -R {{ contentbot_uid }}:{{ contentbot_gid }} /opt/wtrading/var
+      [ -f /opt/wtrading/var/market-lens.sqlite ] && chmod 0600 /opt/wtrading/var/market-lens.sqlite
+    fi
+
+    # 4. Invest Local
+    if [ -f "${DAY}/invest/data/invest.sqlite" ]; then
+      rm -f /opt/invest/data/invest.sqlite-wal /opt/invest/data/invest.sqlite-shm
+      cp -a "${DAY}/invest/data/invest.sqlite" /opt/invest/data/invest.sqlite
+      chown -R {{ contentbot_uid }}:{{ contentbot_gid }} /opt/invest/data
+      chmod 0600 /opt/invest/data/invest.sqlite
+    fi
+
+    # 5. CV Portfolio
+    if [ -f "${DAY}/cv/data/portfolio.sqlite" ]; then
+      rm -f /opt/cv/data/portfolio.sqlite-wal /opt/cv/data/portfolio.sqlite-shm
+      cp -a "${DAY}/cv/data/portfolio.sqlite" /opt/cv/data/portfolio.sqlite
+      chown -R {{ contentbot_uid }}:{{ contentbot_gid }} /opt/cv/data
+      chmod 0600 /opt/cv/data/portfolio.sqlite
+    fi
+
+    # 6. MasterLearn
+    if [ -f "${DAY}/masterlearn/masterlearn.sqlite" ]; then
+      cp -a "${DAY}/masterlearn/masterlearn.sqlite" /opt/masterlearn/masterlearn.sqlite
+    fi
+    if [ -d "${DAY}/masterlearn/var" ]; then
+      cp -a "${DAY}/masterlearn/var/." /opt/masterlearn/var/
+    fi
+
+    # 7. WENG State & Caddyfile
+    for jf in students.json admin_state.json access_codes.json; do
+      if [ -f "${DAY}/weng/${jf}" ]; then
+        cp -a "${DAY}/weng/${jf}" "/opt/weng/${jf}"
+        chmod 0600 "/opt/weng/${jf}"
+      fi
+    done
+    if [ -f "${DAY}/caddy/Caddyfile" ]; then
+      cp -a "${DAY}/caddy/Caddyfile" /opt/weng/Caddyfile
+    fi
+
+    # 8. Tools Hub Data & Portal Static Hub
+    if [ -d "${DAY}/tools_hub/data" ]; then
+      cp -a "${DAY}/tools_hub/data/." /opt/tools-hub/data/
+    fi
+    if [ -d "${DAY}/portal" ]; then
+      cp -a "${DAY}/portal/." /opt/portal/
+    fi
+
+    # 9. WordPress Uploads Overlay
+    if [ -d "${DAY}/travel_uploads/uploads" ]; then
+      mkdir -p /opt/travel/html/wp-content/uploads
+      cp -a "${DAY}/travel_uploads/uploads/." /opt/travel/html/wp-content/uploads/
+      chown -R 33:33 /opt/travel/html/wp-content/uploads
+    fi
+
+    # 10. Content Factory n8n Named Volume & Data
+    if [ -f "${DAY}/content_factory/n8n_data_volume.tar.gz" ]; then
+      docker volume create content_factory_n8n_data >/dev/null
+      N8N_MP="$(docker volume inspect content_factory_n8n_data --format '{{ '{{.Mountpoint}}' }}')"
+      tar -xzf "${DAY}/content_factory/n8n_data_volume.tar.gz" -C "${N8N_MP}"
+    fi
+    if [ -d "${DAY}/content_factory/files_data" ]; then
+      cp -a "${DAY}/content_factory/files_data/." /opt/content-factory/data/
+    fi
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Start database containers ONLY (MariaDB + 2x PostgreSQL + Redis) before restoring SQL dumps
+  ansible.builtin.shell: |
+    set -euo pipefail
+    docker compose -p travel -f /opt/travel/docker-compose.yml up -d travel_db
+    docker compose -p templates -f /opt/templates/docker-compose.yml up -d templates-db
+    docker compose -p content_factory -f /opt/content-factory/docker-compose.yml up -d postgres redis
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Wait for MariaDB (travel_db) and import travel_wp.sql
+  ansible.builtin.shell: |
+    set -euo pipefail
+    set -a
+    . /etc/laptc/secrets.env
+    set +a
+
+    SQL_FILE="{{ restore_stage_dir }}/daily/travel_wp.sql"
+    [ -s "${SQL_FILE}" ] || { echo "Missing ${SQL_FILE}" >&2; exit 1; }
+
+    READY=0
+    for i in $(seq 1 45); do
+      if docker exec -e MYSQL_PWD="${TRAVEL_DB_ROOT_PASSWORD}" travel_db mariadb -u root -e "SELECT 1;" >/dev/null 2>&1; then
+        READY=1
+        break
+      fi
+      sleep 2
+    done
+    [ "${READY}" -eq 1 ] || { echo "MariaDB travel_db did not become ready in time" >&2; exit 1; }
+
+    docker exec -i -e MYSQL_PWD="${TRAVEL_DB_ROOT_PASSWORD}" travel_db \
+      mariadb -u root travel_wp < "${SQL_FILE}"
+  args:
+    executable: /bin/bash
+  no_log: true
+  changed_when: true
+
+- name: Wait for Templates PostgreSQL (templates_db) and import templates_laptc.sql
+  ansible.builtin.shell: |
+    set -euo pipefail
+    SQL_FILE="{{ restore_stage_dir }}/daily/templates_laptc.sql"
+    [ -s "${SQL_FILE}" ] || { echo "Missing ${SQL_FILE}" >&2; exit 1; }
+
+    READY=0
+    for i in $(seq 1 45); do
+      HEALTH="$(docker inspect --format '{{ '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' }}' templates_db 2>/dev/null || echo none)"
+      if [ "${HEALTH}" = "healthy" ] && docker exec templates_db psql -U templates_user -d templates_laptc -c "SELECT 1;" >/dev/null 2>&1; then
+        READY=1
+        break
+      fi
+      sleep 2
+    done
+    [ "${READY}" -eq 1 ] || { echo "PostgreSQL templates_db did not become healthy in time" >&2; exit 1; }
+
+    docker exec -i templates_db \
+      psql -v ON_ERROR_STOP=1 -U templates_user -d templates_laptc < "${SQL_FILE}"
+  args:
+    executable: /bin/bash
+  changed_when: true
+
+- name: Wait for Content Factory PostgreSQL and import content_factory.sql
+  ansible.builtin.shell: |
+    set -euo pipefail
+    set -a
+    . /etc/laptc/secrets.env
+    set +a
+
+    SQL_FILE="{{ restore_stage_dir }}/daily/content_factory.sql"
+    [ -s "${SQL_FILE}" ] || { echo "Missing ${SQL_FILE}" >&2; exit 1; }
+
+    READY=0
+    for i in $(seq 1 45); do
+      HEALTH="$(docker inspect --format '{{ '{{if .State.Health}}{{.State.Health.Status}}{{else}}none{{end}}' }}' content_factory-postgres-1 2>/dev/null || echo none)"
+      if [ "${HEALTH}" = "healthy" ] && docker exec -e PGPASSWORD="${CONTENT_FACTORY_PG_PASSWORD}" content_factory-postgres-1 psql -U content_factory -d content_factory -c "SELECT 1;" >/dev/null 2>&1; then
+        READY=1
+        break
+      fi
+      sleep 2
+    done
+    [ "${READY}" -eq 1 ] || { echo "PostgreSQL content_factory-postgres-1 did not become healthy in time" >&2; exit 1; }
+
+    docker exec -i -e PGPASSWORD="${CONTENT_FACTORY_PG_PASSWORD}" content_factory-postgres-1 \
+      psql -v ON_ERROR_STOP=1 -U content_factory -d content_factory < "${SQL_FILE}"
+  args:
+    executable: /bin/bash
+  no_log: true
+  changed_when: true
